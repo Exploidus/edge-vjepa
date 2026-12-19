@@ -10,6 +10,7 @@ import torch
 
 from edge_vjepa.env import RoboticsVideoDataset
 from edge_vjepa.export import load_checkpoint
+from edge_vjepa.model import encode_prompts
 
 
 class EdgeController:
@@ -33,6 +34,7 @@ class EdgeController:
         num_candidates: int = 16,
         cem_iters: int = 2,
         top_k: int = 4,
+        prompt: str | None = None,
     ) -> Tuple[torch.Tensor, float]:
         """Return the best next action chunk (fut_frames, action_dim) and latent cost."""
         fut_frames = self.cfg.num_frames - (self.cfg.t_patches // 2) * self.cfg.tubelet_size
@@ -43,13 +45,20 @@ class EdgeController:
         ctx_s = ctx_state.to(self.device)
         goal_v = goal_video.to(self.device)
         goal_s = goal_state.to(self.device)
+        text_ids = (
+            encode_prompts(prompt, max_len=self.cfg.max_text_len).to(self.device)
+            if prompt
+            else None
+        )
 
         best_action = mean
         best_cost = float("inf")
         for _ in range(max(cem_iters, 1)):
             eps = torch.randn(num_candidates, fut_frames, self.cfg.action_dim, device=self.device)
             cands = torch.clamp(mean.unsqueeze(0) + std.unsqueeze(0) * eps, -1.0, 1.0)
-            best_idx, costs = self.model.plan_mpc(ctx_v, ctx_s, goal_v, goal_s, cands)
+            best_idx, costs = self.model.plan_mpc(
+                ctx_v, ctx_s, goal_v, goal_s, cands, text_ids=text_ids
+            )
             best_action = cands[best_idx]
             best_cost = float(costs[best_idx].item())
 
@@ -66,6 +75,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default="artifacts/edge_vjepa.pt")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--steps", type=int, default=50)
+    parser.add_argument("--prompt", type=str, default="reach green block avoid red obstacle")
     args = parser.parse_args()
 
     ctrl = EdgeController(args.checkpoint, device_str=args.device)
@@ -79,7 +89,7 @@ def main() -> None:
     goal_s = state[ctx_frames:].unsqueeze(0)
 
     # Warmup
-    _, _ = ctrl.step(ctx_v, ctx_s, goal_v, goal_s)
+    _, _ = ctrl.step(ctx_v, ctx_s, goal_v, goal_s, prompt=args.prompt)
     if ctrl.device.type == "cuda":
         torch.cuda.synchronize()
 
@@ -92,6 +102,7 @@ def main() -> None:
             s[:ctx_frames].unsqueeze(0),
             v[ctx_frames:].unsqueeze(0),
             s[ctx_frames:].unsqueeze(0),
+            prompt=args.prompt,
         )
     if ctrl.device.type == "cuda":
         torch.cuda.synchronize()

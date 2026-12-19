@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 
 from edge_vjepa.env import EpisodeDataset, RoboticsVideoDataset
 from edge_vjepa.export import export_torchscript, save_checkpoint
-from edge_vjepa.model import EdgeVJEPA, EdgeVJEPAConfig, vjepa_loss
+from edge_vjepa.model import EdgeVJEPA, EdgeVJEPAConfig, encode_prompts, vjepa_loss
 
 
 @torch.no_grad()
@@ -35,7 +35,10 @@ def evaluate_mpc_ranking(
 
     n = min(num_episodes, len(dataset))
     for i in range(n):
-        video, state, actions = dataset[i]
+        item = dataset[i]
+        video, state, actions = item[0], item[1], item[2]
+        prompt = item[3] if len(item) > 3 else "reach green block avoid red obstacle"
+        text_ids = encode_prompts(prompt, max_len=cfg.max_text_len).to(device)
         ctx_v = video[:ctx_frames].unsqueeze(0).to(device)
         ctx_s = state[:ctx_frames].unsqueeze(0).to(device)
         goal_v = video[ctx_frames:].unsqueeze(0).to(device)
@@ -48,7 +51,7 @@ def evaluate_mpc_ranking(
         cands = torch.cat([true_act, distractors], dim=0)
 
         with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp and device.type == "cuda"):
-            best_idx, costs = model.plan_mpc(ctx_v, ctx_s, goal_v, goal_s, cands)
+            best_idx, costs = model.plan_mpc(ctx_v, ctx_s, goal_v, goal_s, cands, text_ids=text_ids)
 
         if best_idx == 0:
             top1 += 1
@@ -92,8 +95,12 @@ def train_edge_vjepa(
         train_ds = EpisodeDataset(data_path, num_frames=cfg.num_frames, img_size=cfg.img_size)
         eval_ds = train_ds
     else:
-        train_ds = RoboticsVideoDataset(num_episodes=1024, num_frames=cfg.num_frames, img_size=cfg.img_size, seed=11)
-        eval_ds = RoboticsVideoDataset(num_episodes=128, num_frames=cfg.num_frames, img_size=cfg.img_size, seed=99)
+        train_ds = RoboticsVideoDataset(
+            num_episodes=1024, num_frames=cfg.num_frames, img_size=cfg.img_size, seed=11, return_prompt=True
+        )
+        eval_ds = RoboticsVideoDataset(
+            num_episodes=128, num_frames=cfg.num_frames, img_size=cfg.img_size, seed=99, return_prompt=True
+        )
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
 
     t_start = time.perf_counter()
@@ -101,14 +108,19 @@ def train_edge_vjepa(
         model.train()
         total_loss = 0.0
         steps = 0
-        for video, state, actions in train_loader:
-            video = video.to(device, non_blocking=True)
-            state = state.to(device, non_blocking=True)
-            actions = actions.to(device, non_blocking=True)
+        for batch in train_loader:
+            video = batch[0].to(device, non_blocking=True)
+            state = batch[1].to(device, non_blocking=True)
+            actions = batch[2].to(device, non_blocking=True)
+            text_ids = (
+                encode_prompts(batch[3], max_len=cfg.max_text_len).to(device, non_blocking=True)
+                if len(batch) > 3
+                else None
+            )
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-                pred, tgt, ctx_lat = model(video, state, actions)
+                pred, tgt, ctx_lat = model(video, state, actions, text_ids=text_ids)
                 loss, _ = vjepa_loss(pred, tgt, ctx_lat)
 
             scaler.scale(loss).backward()

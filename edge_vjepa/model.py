@@ -4,11 +4,25 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Iterable, List, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def encode_prompts(prompts: str | Iterable[str], max_len: int = 32) -> torch.Tensor:
+    """Convert string prompt(s) into fixed-length UTF-8 byte token IDs (B, max_len)."""
+    if isinstance(prompts, str):
+        items: List[str] = [prompts]
+    else:
+        items = list(prompts)
+    out = torch.zeros(len(items), max_len, dtype=torch.long)
+    for i, text in enumerate(items):
+        raw = text.strip().lower().encode("utf-8")[:max_len]
+        if raw:
+            out[i, : len(raw)] = torch.tensor(list(raw), dtype=torch.long)
+    return out
 
 
 @dataclass
@@ -20,6 +34,8 @@ class EdgeVJEPAConfig:
     tubelet_size: int = 2
     state_dim: int = 4
     action_dim: int = 2
+    text_vocab_size: int = 256
+    max_text_len: int = 32
     d_model: int = 192
     n_heads: int = 4
     encoder_layers: int = 4
@@ -98,8 +114,30 @@ class TubeletTokenizer(nn.Module):
         return self.norm(x.reshape(bsz, t_p * self.cfg.spatial_patches, self.cfg.d_model))
 
 
+class TextCommandEncoder(nn.Module):
+    """Lightweight byte-level text command encoder for edge language conditioning."""
+
+    def __init__(self, vocab_size: int, max_len: int, out_dim: int) -> None:
+        super().__init__()
+        self.embed = nn.Embedding(vocab_size, out_dim, padding_idx=0)
+        self.pos = nn.Parameter(torch.randn(1, max_len, out_dim) * 0.02)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(out_dim),
+            nn.Linear(out_dim, out_dim),
+            nn.GELU(),
+            nn.Linear(out_dim, out_dim),
+        )
+
+    def forward(self, text_ids: torch.Tensor) -> torch.Tensor:
+        # text_ids: (B, L) -> (B, 1, out_dim)
+        mask = (text_ids != 0).unsqueeze(-1).float()
+        x = self.embed(text_ids) + self.pos[:, : text_ids.size(1), :]
+        pooled = (x * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+        return self.proj(pooled).unsqueeze(1)
+
+
 class EdgeVJEPA(nn.Module):
-    """Action-Conditioned Edge V-JEPA with EMA Target Encoder and Latent Predictor."""
+    """Action- and Language-Conditioned Edge V-JEPA with EMA Target Encoder."""
 
     def __init__(self, cfg: EdgeVJEPAConfig) -> None:
         super().__init__()
@@ -119,7 +157,10 @@ class EdgeVJEPA(nn.Module):
         for p in self._target_parameters():
             p.requires_grad_(False)
 
-        # Action-conditioned predictor
+        # Action- and language-conditioned predictor
+        self.text_encoder = TextCommandEncoder(
+            cfg.text_vocab_size, cfg.max_text_len, cfg.predictor_dim
+        )
         self.pred_in = nn.Linear(cfg.d_model, cfg.predictor_dim)
         self.action_proj = nn.Linear(cfg.action_dim * cfg.tubelet_size, cfg.predictor_dim)
         self.mask_token = nn.Parameter(torch.randn(1, 1, cfg.predictor_dim) * 0.02)
@@ -158,12 +199,14 @@ class EdgeVJEPA(nn.Module):
         future_actions: torch.Tensor,
         ctx_steps: int,
         fut_steps: int,
+        text_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict future tubelet latents conditioned on candidate actions.
+        """Predict future tubelet latents conditioned on candidate actions and optional text command.
 
         Args:
             ctx_latents: (B, ctx_steps * S, d_model)
             future_actions: (B, fut_steps * tubelet_size, action_dim)
+            text_ids: optional (B, L) UTF-8 token IDs
         """
         bsz = ctx_latents.size(0)
         s_patches = self.cfg.spatial_patches
@@ -182,7 +225,11 @@ class EdgeVJEPA(nn.Module):
             + self.pred_pos_embed[:, n_ctx : n_ctx + n_fut, :]
             + act_tokens
         )
-        pred_seq = torch.cat([pred_ctx, mask_tokens], dim=1)
+        if text_ids is not None:
+            text_tok = self.text_encoder(text_ids)  # (B, 1, pred_dim)
+            pred_seq = torch.cat([text_tok, pred_ctx, mask_tokens], dim=1)
+        else:
+            pred_seq = torch.cat([pred_ctx, mask_tokens], dim=1)
         pred_out = self.pred_out(self.predictor(pred_seq)[:, -n_fut:, :])
         return F.layer_norm(pred_out, (pred_out.size(-1),))
 
@@ -192,14 +239,9 @@ class EdgeVJEPA(nn.Module):
         state: torch.Tensor,
         actions: torch.Tensor,
         ctx_steps: int | None = None,
+        text_ids: torch.Tensor | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forward pass for action-conditioned video-to-latent JEPA.
-
-        Args:
-            video: (B, T, C, H, W)
-            state: (B, T, state_dim)
-            actions: (B, T, action_dim) where actions[:, t] transitions into frame t
-        """
+        """Forward pass for action- and language-conditioned video-to-latent JEPA."""
         t_p = self.cfg.t_patches
         ctx_steps = (t_p // 2) if ctx_steps is None else ctx_steps
         fut_steps = t_p - ctx_steps
@@ -218,6 +260,7 @@ class EdgeVJEPA(nn.Module):
             actions[:, ctx_frames:],
             ctx_steps=ctx_steps,
             fut_steps=fut_steps,
+            text_ids=text_ids,
         )
         return pred_fut, tgt_fut, ctx_latents
 
@@ -229,23 +272,19 @@ class EdgeVJEPA(nn.Module):
         goal_video: torch.Tensor,
         goal_state: torch.Tensor,
         candidate_actions: torch.Tensor,
+        text_ids: torch.Tensor | None = None,
     ) -> Tuple[int, torch.Tensor]:
-        """Rank K candidate action sequences in parallel against a goal latent state.
-
-        Args:
-            ctx_video: (1, ctx_frames, C, H, W)
-            ctx_state: (1, ctx_frames, state_dim)
-            goal_video: (1, fut_frames, C, H, W)
-            goal_state: (1, fut_frames, state_dim)
-            candidate_actions: (K, fut_frames, action_dim)
-        """
+        """Rank K candidate action sequences in parallel against a goal latent state."""
         k_cands = candidate_actions.size(0)
         ctx_steps = ctx_video.size(1) // self.cfg.tubelet_size
         fut_steps = goal_video.size(1) // self.cfg.tubelet_size
         s_patches = self.cfg.spatial_patches
 
         ctx_lat = self.encode_context(ctx_video, ctx_state).expand(k_cands, -1, -1)
-        pred_fut = self.predict_future(ctx_lat, candidate_actions, ctx_steps=ctx_steps, fut_steps=fut_steps)
+        exp_text = text_ids.expand(k_cands, -1) if text_ids is not None else None
+        pred_fut = self.predict_future(
+            ctx_lat, candidate_actions, ctx_steps=ctx_steps, fut_steps=fut_steps, text_ids=exp_text
+        )
 
         goal_tok = self.target_tokenizer(goal_video, goal_state)
         n_ctx = ctx_steps * s_patches

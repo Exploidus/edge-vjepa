@@ -107,7 +107,7 @@ def rollout_trajectory(
 
 
 class RoboticsVideoDataset(Dataset):
-    """Generates (video, state, actions) trajectories for Edge V-JEPA training."""
+    """Generates (video, state, actions[, prompt]) trajectories for Edge V-JEPA training."""
 
     def __init__(
         self,
@@ -115,23 +115,33 @@ class RoboticsVideoDataset(Dataset):
         num_frames: int = 8,
         img_size: int = 64,
         seed: int = 42,
+        return_prompt: bool = False,
     ) -> None:
         super().__init__()
+        self.return_prompt = return_prompt
         rng = np.random.default_rng(seed)
-        vids, sts, acts = [], [], []
-        for _ in range(num_episodes):
+        vids, sts, acts, prompts = [], [], [], []
+        for idx in range(num_episodes):
             v, s, a = rollout_trajectory(rng, num_frames=num_frames, img_size=img_size)
             vids.append(v)
             sts.append(s)
             acts.append(a)
+            prompts.append(
+                "reach green block avoid red obstacle"
+                if idx % 2 == 0
+                else "move arm smoothly to target"
+            )
         self.video = torch.from_numpy(np.stack(vids, axis=0))
         self.state = torch.from_numpy(np.stack(sts, axis=0))
         self.actions = torch.from_numpy(np.stack(acts, axis=0))
+        self.prompts = prompts
 
     def __len__(self) -> int:
         return self.video.size(0)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int):
+        if self.return_prompt:
+            return self.video[idx], self.state[idx], self.actions[idx], self.prompts[idx]
         return self.video[idx], self.state[idx], self.actions[idx]
 
 

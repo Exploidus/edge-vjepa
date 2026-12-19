@@ -98,8 +98,33 @@ def test_episode_dataset_checkpoint_torchscript_and_controller(tmp_path):
         _, ts_costs = ts_mod(ctx_v, ctx_s, goal_v, goal_s, cands)
     assert torch.max(torch.abs(py_costs - ts_costs)).item() < 1e-4
 
-    # 3. Live CEM controller
+    # 3. Live CEM controller (with text prompt)
     ctrl = EdgeController(str(ckpt_path), device_str="cpu")
-    act_chunk, cost = ctrl.step(ctx_v, ctx_s, goal_v, goal_s, num_candidates=8, cem_iters=2)
+    act_chunk, cost = ctrl.step(
+        ctx_v,
+        ctx_s,
+        goal_v,
+        goal_s,
+        num_candidates=8,
+        cem_iters=2,
+        prompt="reach green block avoid red obstacle",
+    )
     assert act_chunk.shape == (4, 2)
     assert isinstance(cost, float)
+
+
+def test_language_conditioning_changes_prediction():
+    from edge_vjepa.model import encode_prompts
+
+    cfg = EdgeVJEPAConfig()
+    model = EdgeVJEPA(cfg).eval()
+    ctx_v = torch.randn(1, 4, 3, 64, 64)
+    ctx_s = torch.randn(1, 4, cfg.state_dim)
+    act = torch.zeros(1, 4, cfg.action_dim)
+
+    ctx_lat = model.encode_context(ctx_v, ctx_s)
+    t1 = encode_prompts("reach green block", max_len=cfg.max_text_len)
+    t2 = encode_prompts("avoid red obstacle", max_len=cfg.max_text_len)
+    p1 = model.predict_future(ctx_lat, act, ctx_steps=2, fut_steps=2, text_ids=t1)
+    p2 = model.predict_future(ctx_lat, act, ctx_steps=2, fut_steps=2, text_ids=t2)
+    assert not torch.allclose(p1, p2)
