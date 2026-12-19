@@ -101,6 +101,20 @@ def export_torchscript(
         torch.zeros(num_candidates, fut_frames, cfg.action_dim, device=device),
     )
     with torch.no_grad():
-        traced = torch.jit.trace(wrapper, example_inputs, check_trace=False)
-    traced.save(str(out))
+        if hasattr(torch.jit, "trace"):
+            traced = torch.jit.trace(wrapper, example_inputs, check_trace=False)
+            traced.save(str(out))
+        else:
+            exported = torch.export.export(wrapper, example_inputs)
+            torch.export.save(exported, str(out))
     return out
+
+
+def load_exported_planner(path: str | Path) -> Any:
+    """Load an exported planner saved by export_torchscript()."""
+    if hasattr(torch.jit, "trace"):
+        try:
+            return torch.jit.load(str(path))
+        except Exception:
+            pass
+    return torch.export.load(str(path)).module()

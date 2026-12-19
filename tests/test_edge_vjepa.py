@@ -55,7 +55,12 @@ def test_episode_dataset_checkpoint_torchscript_and_controller(tmp_path):
     import numpy as np
 
     from edge_vjepa.env import EpisodeDataset
-    from edge_vjepa.export import export_torchscript, load_checkpoint, save_checkpoint
+    from edge_vjepa.export import (
+        export_torchscript,
+        load_checkpoint,
+        load_exported_planner,
+        save_checkpoint,
+    )
     from edge_vjepa.serve import EdgeController
 
     # 1. Real .npz episode with (T, H, W, C) uint8 frames -> EpisodeDataset
@@ -80,7 +85,7 @@ def test_episode_dataset_checkpoint_torchscript_and_controller(tmp_path):
     assert metrics["mpc_top1"] == 0.6
 
     ts_path = export_torchscript(loaded, tmp_path / "mpc.pt", device="cpu", num_candidates=8)
-    ts_mod = torch.jit.load(str(ts_path))
+    ts_mod = load_exported_planner(ts_path)
 
     ctx_v = torch.randn(1, 4, 3, 64, 64)
     ctx_s = torch.randn(1, 4, 4)
