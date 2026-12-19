@@ -1,6 +1,10 @@
 # edge-vjepa
 
-Action- and language-conditioned Video-JEPA for single-GPU robotics and physical AI. Encodes `3D` video tubelets plus proprioceptive state with an EMA target encoder, predicts future latent states conditioned on candidate actions and text commands, and ranks trajectories via batched latent MPC.
+[![CI](https://github.com/Exploidus/edge-vjepa/actions/workflows/ci.yml/badge.svg)](https://github.com/Exploidus/edge-vjepa/actions/workflows/ci.yml)
+[![Security & SBOM](https://github.com/Exploidus/edge-vjepa/actions/workflows/security.yml/badge.svg)](https://github.com/Exploidus/edge-vjepa/actions/workflows/security.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+**Production-ready** action- and language-conditioned Video-JEPA for single-GPU robotics and physical AI. Encodes `3D` video tubelets plus proprioceptive state with an EMA target encoder, predicts future latent states conditioned on candidate actions and text commands, and ranks trajectories via batched latent MPC.
 
 ## Setup and test
 
@@ -22,6 +26,12 @@ Retrain on recorded `.npz` episodes (`video`, `state`, `actions`):
 ```sh
 python -m edge_vjepa.train --data path/to/episodes --epochs 12 --device cuda --save artifacts/edge_vjepa.pt
 ```
+
+## Fuzzing & SBOM
+
+- **Fuzz & Property Tests**: `tests/test_fuzz_edge_vjepa.py` fuzzes prompt encoding, MPC numerical stability, and malformed `.npz` episode files.
+- **SBOM**: CycloneDX SBOM (`edge-vjepa.cdx.json`) is generated and published on every CI run via `anchore/sbom-action`.
+- **Security**: See [SECURITY.md](SECURITY.md).
 
 ## Numbers (RTX 3060 12 GB)
 
