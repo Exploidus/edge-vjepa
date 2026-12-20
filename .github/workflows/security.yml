@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  fuzz:
+  property-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
-      - name: Run fuzz and property tests
+      - name: Run Hypothesis property tests (prompts, .npz episode loader, planner)
         run: pytest tests/test_fuzz_edge_vjepa.py -v
 
   sbom:

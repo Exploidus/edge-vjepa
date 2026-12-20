@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -25,5 +28,5 @@ jobs:
 
       - name: Smoke test training, TorchScript export, and controller
         run: |
-          python -m edge_vjepa.train --epochs 1 --batch-size 8 --device cpu --save artifacts/ci.pt --export-ts artifacts/ci_mpc.pt
-          python -m edge_vjepa.serve --checkpoint artifacts/ci.pt --device cpu --steps 5
+          python -m edge_vjepa.train --epochs 1 --batch-size 8 --device cpu --train-episodes 32 --num-eval-episodes 16 --save artifacts/ci.pt --export-ts artifacts/ci_mpc.pt
+          python -m edge_vjepa.serve --checkpoint artifacts/ci.pt --device cpu --episodes 2 --max-steps 3 --no-baselines

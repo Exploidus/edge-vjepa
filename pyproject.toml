@@ -14,9 +14,16 @@ dependencies = [
     "numpy>=1.24.0",
 ]
 
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+]
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "hypothesis>=6.100",
 ]
 
 [tool.setuptools.packages.find]

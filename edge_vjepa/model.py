@@ -170,6 +170,18 @@ class EdgeVJEPA(nn.Module):
         )
         self.pred_out = nn.Linear(cfg.predictor_dim, cfg.d_model)
 
+        self._freeze_target_mode()
+
+    def _freeze_target_mode(self) -> None:
+        # The EMA target branch is a teacher: dropout there only adds noise to the targets.
+        self.target_tokenizer.eval()
+        self.target_encoder.eval()
+
+    def train(self, mode: bool = True) -> "EdgeVJEPA":
+        super().train(mode)
+        self._freeze_target_mode()
+        return self
+
     def _context_parameters(self):
         yield from self.tokenizer.parameters()
         yield self.pos_embed
@@ -265,6 +277,31 @@ class EdgeVJEPA(nn.Module):
         return pred_fut, tgt_fut, ctx_latents
 
     @torch.no_grad()
+    def goal_latents(
+        self,
+        ctx_video: torch.Tensor,
+        ctx_state: torch.Tensor,
+        goal_video: torch.Tensor,
+        goal_state: torch.Tensor,
+    ) -> torch.Tensor:
+        """Target-encoder latents of the goal frames, computed the way training targets are.
+
+        Training encodes the *whole* clip (context + future) with the target encoder and keeps the
+        future tokens, so the future latents are contextualised by the earlier frames. The goal is
+        therefore encoded together with the context clip; encoding it alone (as an earlier version did)
+        gives latents from a different distribution than the predictor was trained to match.
+
+        Returns (B, fut_steps * spatial_patches, d_model).
+        """
+        full_video = torch.cat([ctx_video, goal_video], dim=1)
+        full_state = torch.cat([ctx_state, goal_state], dim=1)
+        n_ctx = (ctx_video.size(1) // self.cfg.tubelet_size) * self.cfg.spatial_patches
+        tokens = self.target_tokenizer(full_video, full_state)
+        latents = self.target_encoder(tokens + self.target_pos_embed[:, : tokens.size(1), :])
+        latents = latents[:, n_ctx:, :]
+        return F.layer_norm(latents, (latents.size(-1),))
+
+    @torch.no_grad()
     def plan_mpc(
         self,
         ctx_video: torch.Tensor,
@@ -274,10 +311,23 @@ class EdgeVJEPA(nn.Module):
         candidate_actions: torch.Tensor,
         text_ids: torch.Tensor | None = None,
     ) -> Tuple[int, torch.Tensor]:
-        """Rank K candidate action sequences in parallel against a goal latent state."""
+        """Rank K candidate action sequences in parallel against a goal latent state.
+
+        ``goal_video`` / ``goal_state`` are the frames to reach (``fut_frames`` of them; a single goal
+        observation can be repeated). Cost is the latent distance on the final future tubelet.
+        """
         k_cands = candidate_actions.size(0)
+        if ctx_video.size(0) != 1 or goal_video.size(0) != 1:
+            raise ValueError("plan_mpc expects a single context/goal (batch size 1)")
         ctx_steps = ctx_video.size(1) // self.cfg.tubelet_size
         fut_steps = goal_video.size(1) // self.cfg.tubelet_size
+        if ctx_steps < 1 or fut_steps < 1 or ctx_steps + fut_steps > self.cfg.t_patches:
+            raise ValueError("context/goal lengths do not fit the model's num_frames")
+        if candidate_actions.shape[1:] != (fut_steps * self.cfg.tubelet_size, self.cfg.action_dim):
+            raise ValueError(
+                f"candidate_actions must be (K, {fut_steps * self.cfg.tubelet_size}, {self.cfg.action_dim}), "
+                f"got {tuple(candidate_actions.shape)}"
+            )
         s_patches = self.cfg.spatial_patches
 
         ctx_lat = self.encode_context(ctx_video, ctx_state).expand(k_cands, -1, -1)
@@ -285,12 +335,7 @@ class EdgeVJEPA(nn.Module):
         pred_fut = self.predict_future(
             ctx_lat, candidate_actions, ctx_steps=ctx_steps, fut_steps=fut_steps, text_ids=exp_text
         )
-
-        goal_tok = self.target_tokenizer(goal_video, goal_state)
-        n_ctx = ctx_steps * s_patches
-        n_fut = fut_steps * s_patches
-        goal_lat = self.target_encoder(goal_tok + self.target_pos_embed[:, n_ctx : n_ctx + n_fut, :])
-        goal_lat = F.layer_norm(goal_lat, (goal_lat.size(-1),)).expand(k_cands, -1, -1)
+        goal_lat = self.goal_latents(ctx_video, ctx_state, goal_video, goal_state).expand(k_cands, -1, -1)
 
         # Mean latent distance over the final future tubelet
         last_pred = pred_fut[:, -s_patches:, :]

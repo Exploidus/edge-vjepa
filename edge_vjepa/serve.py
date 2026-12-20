@@ -1,20 +1,37 @@
-"""Closed-loop Edge V-JEPA robot controller (CEM / MPC latent planning)."""
+"""Latent-MPC (CEM) controller and a real closed-loop evaluation on the 2D reach environment.
+
+``run_closed_loop`` actually steps the simulator: each step the controller sees the last observations,
+plans an action chunk against the goal observation (end-effector on the green block), executes only the
+first action, observes the result and replans. Success means the end-effector gets within
+``success_radius`` of the goal block centre within ``max_steps``. A random policy and a scripted
+greedy policy (privileged: knows the goal position and arm gain) are available as references.
+"""
 
 from __future__ import annotations
 
 import argparse
 import time
-from typing import Tuple
+from typing import Dict, Tuple
 
+import numpy as np
 import torch
 
-from edge_vjepa.env import RoboticsVideoDataset
+from edge_vjepa.env import (
+    ACTION_SCALE,
+    PROMPT_GAINS,
+    PROMPTS,
+    ReachEnv,
+    behavior_action,
+    render_goal,
+    sample_init_state,
+)
 from edge_vjepa.export import load_checkpoint
 from edge_vjepa.model import encode_prompts
+from edge_vjepa.train import wilson_interval
 
 
 class EdgeController:
-    """Real-time closed-loop latent MPC controller using CEM refinement."""
+    """Latent MPC controller using CEM refinement over action chunks."""
 
     def __init__(self, checkpoint_path: str, device_str: str = "auto") -> None:
         self.device = torch.device(
@@ -36,7 +53,7 @@ class EdgeController:
         top_k: int = 4,
         prompt: str | None = None,
     ) -> Tuple[torch.Tensor, float]:
-        """Return the best next action chunk (fut_frames, action_dim) and latent cost."""
+        """Return the lowest-cost action chunk (fut_frames, action_dim) seen across CEM iterations and its cost."""
         fut_frames = self.cfg.num_frames - (self.cfg.t_patches // 2) * self.cfg.tubelet_size
         mean = torch.zeros(fut_frames, self.cfg.action_dim, device=self.device)
         std = torch.ones(fut_frames, self.cfg.action_dim, device=self.device) * 0.6
@@ -46,9 +63,7 @@ class EdgeController:
         goal_v = goal_video.to(self.device)
         goal_s = goal_state.to(self.device)
         text_ids = (
-            encode_prompts(prompt, max_len=self.cfg.max_text_len).to(self.device)
-            if prompt
-            else None
+            encode_prompts(prompt, max_len=self.cfg.max_text_len).to(self.device) if prompt else None
         )
 
         best_action = mean
@@ -56,11 +71,10 @@ class EdgeController:
         for _ in range(max(cem_iters, 1)):
             eps = torch.randn(num_candidates, fut_frames, self.cfg.action_dim, device=self.device)
             cands = torch.clamp(mean.unsqueeze(0) + std.unsqueeze(0) * eps, -1.0, 1.0)
-            best_idx, costs = self.model.plan_mpc(
-                ctx_v, ctx_s, goal_v, goal_s, cands, text_ids=text_ids
-            )
-            best_action = cands[best_idx]
-            best_cost = float(costs[best_idx].item())
+            best_idx, costs = self.model.plan_mpc(ctx_v, ctx_s, goal_v, goal_s, cands, text_ids=text_ids)
+            if float(costs[best_idx]) < best_cost:
+                best_cost = float(costs[best_idx])
+                best_action = cands[best_idx]
 
             elite_idx = torch.topk(costs, k=min(top_k, num_candidates), largest=False).indices
             elites = cands[elite_idx]
@@ -70,47 +84,129 @@ class EdgeController:
         return best_action.cpu(), best_cost
 
 
+def run_closed_loop(
+    ctrl: EdgeController | None,
+    episodes: int = 20,
+    max_steps: int = 30,
+    prompt: str = PROMPTS[0],
+    seed: int = 7,
+    num_candidates: int = 16,
+    cem_iters: int = 2,
+    policy: str = "model",
+    success_radius: float = 0.08,
+    img_size: int = 64,
+    num_frames: int = 8,
+    tubelet_size: int = 2,
+    t_patches: int = 4,
+) -> Dict[str, float]:
+    """Run ``episodes`` closed-loop episodes with ``policy`` in {"model", "random", "analytic"}."""
+    if policy not in ("model", "random", "analytic"):
+        raise ValueError(f"unknown policy {policy!r}")
+    if policy == "model":
+        if ctrl is None:
+            raise ValueError("policy='model' needs a controller")
+        cfg = ctrl.cfg
+        img_size, num_frames, tubelet_size, t_patches = cfg.img_size, cfg.num_frames, cfg.tubelet_size, cfg.t_patches
+    if prompt not in PROMPTS:
+        raise ValueError(f"prompt must be one of {PROMPTS}")
+    gain = PROMPT_GAINS[PROMPTS.index(prompt)]
+    ctx_frames = (t_patches // 2) * tubelet_size
+    fut_frames = num_frames - ctx_frames
+
+    successes = 0
+    final_d, init_d, latency_ms = [], [], []
+    for ep in range(episodes):
+        rng = np.random.default_rng(seed + ep)
+        init = sample_init_state(rng)
+        env = ReachEnv(init, gain=gain, img_size=img_size)
+        frames, states = [], []
+        f, s = env.observe()
+        frames.append(f)
+        states.append(s)
+        for _ in range(ctx_frames - 1):  # fill the context window with the behaviour policy
+            ax, ay = behavior_action(rng, env.ee_x, env.ee_y, env.goal_x, env.goal_y)
+            env.step(ax, ay)
+            f, s = env.observe()
+            frames.append(f)
+            states.append(s)
+        init_d.append(env.distance_to_goal())
+
+        goal_frame, goal_state = render_goal(init, img_size)
+        goal_v = torch.from_numpy(goal_frame)[None, None].repeat(1, fut_frames, 1, 1, 1)
+        goal_s = torch.from_numpy(goal_state)[None, None].repeat(1, fut_frames, 1)
+
+        reached = env.distance_to_goal() < success_radius
+        for _ in range(max_steps):
+            if reached:
+                break
+            if policy == "model":
+                ctx_v = torch.from_numpy(np.stack(frames[-ctx_frames:]))[None]
+                ctx_s = torch.from_numpy(np.stack(states[-ctx_frames:]))[None]
+                t0 = time.perf_counter()
+                chunk, _ = ctrl.step(
+                    ctx_v, ctx_s, goal_v, goal_s, num_candidates=num_candidates,
+                    cem_iters=cem_iters, prompt=prompt,
+                )
+                if ctrl.device.type == "cuda":
+                    torch.cuda.synchronize()
+                latency_ms.append((time.perf_counter() - t0) * 1000.0)
+                ax, ay = (chunk[0].numpy() / ACTION_SCALE).tolist()
+            elif policy == "random":
+                ax, ay = rng.uniform(-0.10, 0.10, size=2).tolist()
+            else:  # analytic: greedy step toward the goal, knows the gain, ignores the obstacle
+                ax = float(np.clip((env.goal_x - env.ee_x) / gain, -0.10, 0.10))
+                ay = float(np.clip((env.goal_y - env.ee_y) / gain, -0.10, 0.10))
+            env.step(ax, ay)
+            f, s = env.observe()
+            frames.append(f)
+            states.append(s)
+            reached = env.distance_to_goal() < success_radius
+        final_d.append(env.distance_to_goal())
+        successes += int(reached)
+
+    lo, hi = wilson_interval(successes, episodes)
+    out = {
+        "episodes": float(episodes),
+        "success_rate": successes / max(episodes, 1),
+        "success_lo": lo,
+        "success_hi": hi,
+        "mean_final_dist": float(np.mean(final_d)),
+        "mean_init_dist": float(np.mean(init_d)),
+    }
+    if latency_ms:
+        out["plan_ms_mean"] = float(np.mean(latency_ms))
+        out["plan_ms_p99"] = float(np.percentile(latency_ms, 99))
+    return out
+
+
+def _fmt(name: str, m: Dict[str, float]) -> str:
+    line = (
+        f"{name:9s} success={m['success_rate']:.2f} [{m['success_lo']:.2f}, {m['success_hi']:.2f}] "
+        f"final_dist={m['mean_final_dist']:.3f} (start {m['mean_init_dist']:.3f})"
+    )
+    if "plan_ms_mean" in m:
+        line += f" | plan {m['plan_ms_mean']:.1f} ms/step (p99 {m['plan_ms_p99']:.1f})"
+    return line
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run closed-loop Edge V-JEPA controller benchmark.")
+    parser = argparse.ArgumentParser(description="Closed-loop evaluation of the Edge V-JEPA latent MPC controller.")
     parser.add_argument("--checkpoint", type=str, default="artifacts/edge_vjepa.pt")
     parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--steps", type=int, default=50)
-    parser.add_argument("--prompt", type=str, default="reach green block avoid red obstacle")
+    parser.add_argument("--episodes", type=int, default=20)
+    parser.add_argument("--max-steps", type=int, default=30)
+    parser.add_argument("--prompt", type=str, default=PROMPTS[0], choices=PROMPTS)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--no-baselines", action="store_true", help="skip the random/analytic reference policies")
     args = parser.parse_args()
 
     ctrl = EdgeController(args.checkpoint, device_str=args.device)
-    ds = RoboticsVideoDataset(num_episodes=16, num_frames=ctrl.cfg.num_frames, img_size=ctrl.cfg.img_size, seed=7)
-    ctx_frames = (ctrl.cfg.t_patches // 2) * ctrl.cfg.tubelet_size
-
-    video, state, _ = ds[0]
-    ctx_v = video[:ctx_frames].unsqueeze(0)
-    ctx_s = state[:ctx_frames].unsqueeze(0)
-    goal_v = video[ctx_frames:].unsqueeze(0)
-    goal_s = state[ctx_frames:].unsqueeze(0)
-
-    # Warmup
-    _, _ = ctrl.step(ctx_v, ctx_s, goal_v, goal_s, prompt=args.prompt)
-    if ctrl.device.type == "cuda":
-        torch.cuda.synchronize()
-
-    t0 = time.perf_counter()
-    last_cost = 0.0
-    for i in range(args.steps):
-        v, s, _ = ds[i % len(ds)]
-        _, last_cost = ctrl.step(
-            v[:ctx_frames].unsqueeze(0),
-            s[:ctx_frames].unsqueeze(0),
-            v[ctx_frames:].unsqueeze(0),
-            s[ctx_frames:].unsqueeze(0),
-            prompt=args.prompt,
-        )
-    if ctrl.device.type == "cuda":
-        torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
-    print(
-        f"EdgeController closed-loop CEM ({ctrl.device.type}, {args.steps} steps): "
-        f"{(elapsed / args.steps) * 1000.0:.2f} ms/step ({args.steps / elapsed:.1f} Hz) | last_cost={last_cost:.4f}"
-    )
+    kw = dict(episodes=args.episodes, max_steps=args.max_steps, prompt=args.prompt, seed=args.seed)
+    print(f"closed loop on the 2D reach env: {args.episodes} episodes, <= {args.max_steps} steps, prompt={args.prompt!r}")
+    print(_fmt("model", run_closed_loop(ctrl, policy="model", **kw)))
+    if not args.no_baselines:
+        for name in ("random", "analytic"):
+            print(_fmt(name, run_closed_loop(None, policy=name, **kw)))
 
 
 if __name__ == "__main__":
