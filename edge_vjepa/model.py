@@ -198,12 +198,27 @@ class EdgeVJEPA(nn.Module):
         for p_ctx, p_tgt in zip(self._context_parameters(), self._target_parameters()):
             p_tgt.data.mul_(m).add_(p_ctx.data, alpha=1.0 - m)
 
+    def _encode_tubelets(
+        self,
+        tokenizer: TubeletTokenizer,
+        pos_embed: torch.Tensor,
+        encoder: TransformerBlockStack,
+        video: torch.Tensor,
+        state: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode each tubelet independently (spatial attention per tubelet, no cross-tubelet leakage)."""
+        bsz = video.size(0)
+        t_p = video.size(1) // self.cfg.tubelet_size
+        s_p = self.cfg.spatial_patches
+        tokens = tokenizer(video, state) + pos_embed[:, : t_p * s_p, :]
+        # (B * T_p, S, D) -> spatial self-attention -> (B, T_p * S, D)
+        lat = encoder(tokens.reshape(bsz * t_p, s_p, self.cfg.d_model))
+        return lat.reshape(bsz, t_p * s_p, self.cfg.d_model)
+
     def encode_context(
         self, video_ctx: torch.Tensor, state_ctx: torch.Tensor | None = None
     ) -> torch.Tensor:
-        tokens = self.tokenizer(video_ctx, state_ctx)
-        n_tok = tokens.size(1)
-        return self.context_encoder(tokens + self.pos_embed[:, :n_tok, :])
+        return self._encode_tubelets(self.tokenizer, self.pos_embed, self.context_encoder, video_ctx, state_ctx)
 
     def predict_future(
         self,
@@ -263,7 +278,9 @@ class EdgeVJEPA(nn.Module):
         ctx_latents = self.encode_context(video[:, :ctx_frames], state[:, :ctx_frames])
 
         with torch.no_grad():
-            tgt_all = self.target_encoder(self.target_tokenizer(video, state) + self.target_pos_embed)
+            tgt_all = self._encode_tubelets(
+                self.target_tokenizer, self.target_pos_embed, self.target_encoder, video, state
+            )
             tgt_fut = tgt_all[:, ctx_steps * s_patches :, :]
             tgt_fut = F.layer_norm(tgt_fut, (tgt_fut.size(-1),))
 
@@ -296,8 +313,9 @@ class EdgeVJEPA(nn.Module):
         full_video = torch.cat([ctx_video, goal_video], dim=1)
         full_state = torch.cat([ctx_state, goal_state], dim=1)
         n_ctx = (ctx_video.size(1) // self.cfg.tubelet_size) * self.cfg.spatial_patches
-        tokens = self.target_tokenizer(full_video, full_state)
-        latents = self.target_encoder(tokens + self.target_pos_embed[:, : tokens.size(1), :])
+        latents = self._encode_tubelets(
+            self.target_tokenizer, self.target_pos_embed, self.target_encoder, full_video, full_state
+        )
         latents = latents[:, n_ctx:, :]
         return F.layer_norm(latents, (latents.size(-1),))
 

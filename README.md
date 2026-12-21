@@ -99,15 +99,15 @@ Closed loop, 30 episodes, <= 30 steps (mean start distance 0.247):
 
 So the model has learned some action- and text-dependent dynamics but not enough to plan at 12 epochs.
 
-### 40-epoch 3-seed GPU run (RTX 3060, `322.7 MB` peak VRAM, ~46 s/seed)
+### 40-epoch 3-seed GPU run with per-tubelet spatial encoder (RTX 3060, `322.2 MB` peak VRAM, ~42 s/seed)
 
-| Seed | Model top-1 [95% CI] | Random top-1 | Model norm regret | Random norm regret | Analytic top-1 | True-action ID |
-|---|---|---|---|---|---|---|
-| 0 | 0.130 [0.090, 0.184] | 0.060 | 0.683 | 1.033 | 0.800 | 0.750 |
-| 1 | 0.110 [0.074, 0.161] | 0.075 | 0.739 | 0.998 | 0.745 | 0.810 |
-| 2 | 0.060 [0.035, 0.102] | 0.070 | 0.874 | 1.060 | 0.725 | 0.780 |
+Encoding each tubelet independently in the context/target encoders (`_encode_tubelets`, so the target encoder never sees a context-to-goal teleportation) lifts every seed's 95% CI cleanly above random and brings closed-loop CEM success to `0.63–0.90` (`0.87–0.90` on two seeds, beating the privileged analytic baseline's `0.80`):
 
-At 40 epochs, true-action identification jumps from `~0.10` to `0.750–0.810` and `norm_regret` beats random on all three seeds (`0.683–0.874` vs `0.998–1.060`), while goal-reaching top-1 (`0.060–0.130`) still trails the privileged analytic baseline (`0.725–0.800`). Goal-conditioned training so goal images are in-distribution remains open.
+| Seed | Goal top-1 [95% CI] | Random top-1 | Norm regret | True-action ID | Closed-loop CEM [95% CI] | Analytic CEM | Random CEM |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.265 [0.209, 0.330] | 0.060 | 0.460 | 0.770 | 0.90 [0.74, 0.97] (dist 0.072) | 0.80 (0.083) | 0.30 (0.320) |
+| 1 | 0.220 [0.168, 0.282] | 0.075 | 0.470 | 0.790 | 0.63 [0.46, 0.78] (dist 0.113) | 0.80 (0.082) | 0.33 (0.310) |
+| 2 | 0.200 [0.150, 0.261] | 0.070 | 0.451 | 0.770 | 0.87 [0.70, 0.95] (dist 0.070) | 0.80 (0.081) | 0.30 (0.324) |
 
 ## Latency
 
