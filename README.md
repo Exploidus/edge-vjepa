@@ -97,10 +97,17 @@ Closed loop, 30 episodes, <= 30 steps (mean start distance 0.247):
 | random | 0.27 [0.14, 0.44] | 0.341 |
 | analytic (privileged) | 0.77 [0.59, 0.88] | 0.082 |
 
-So the model has learned some action- and text-dependent dynamics but not enough to plan. Things worth trying
-next: longer training and more data, watching the variance term printed during training (the training loss rose
-during the last epochs of this run), goal-conditioned training so goal images are in-distribution, and a
-multi-seed protocol.
+So the model has learned some action- and text-dependent dynamics but not enough to plan at 12 epochs.
+
+### 40-epoch 3-seed GPU run (RTX 3060, `322.7 MB` peak VRAM, ~46 s/seed)
+
+| Seed | Model top-1 [95% CI] | Random top-1 | Model norm regret | Random norm regret | Analytic top-1 | True-action ID |
+|---|---|---|---|---|---|---|
+| 0 | 0.130 [0.090, 0.184] | 0.060 | 0.683 | 1.033 | 0.800 | 0.750 |
+| 1 | 0.110 [0.074, 0.161] | 0.075 | 0.739 | 0.998 | 0.745 | 0.810 |
+| 2 | 0.060 [0.035, 0.102] | 0.070 | 0.874 | 1.060 | 0.725 | 0.780 |
+
+At 40 epochs, true-action identification jumps from `~0.10` to `0.750–0.810` and `norm_regret` beats random on all three seeds (`0.683–0.874` vs `0.998–1.060`), while goal-reaching top-1 (`0.060–0.130`) still trails the privileged analytic baseline (`0.725–0.800`). Goal-conditioned training so goal images are in-distribution remains open.
 
 ## Latency
 
@@ -117,6 +124,30 @@ Measured on an NVIDIA GeForce RTX 3060 (4.1M params, `plan_mpc`, 100 iters):
 Training 12 epochs on the RTX 3060 took 13.7 s with 322.7 MB peak VRAM (293.6 MB in WSL2). A full closed-loop CEM step (2 iterations, 16 candidates) took 10.1 ms/step (p99 11.6 ms) on Windows and 9.3 ms/step (p99 11.8 ms) over 50 episodes in WSL2. Re-measure with `python -m edge_vjepa.benchmark`.
 
 `export_torchscript` traces the planner (including the text input) via `torch.jit.trace` when available or falls back to `torch.export.export` (with dynamic candidate batch dimension) on newer PyTorch releases, and verifies parity against `plan_mpc` for two candidate counts before returning.
+
+## Runtime safety layer
+
+`edge_vjepa.safety.SafeController` sits between the planner and an actuator so a slow, broken or confused
+planner cannot hurt the robot or stall the control loop:
+
+```python
+from edge_vjepa.serve import EdgeController
+from edge_vjepa.safety import SafeController, SafetyConfig
+
+guard = SafeController(EdgeController("artifacts/edge_vjepa.pt"), SafetyConfig(max_plan_ms=100, slew_limit=0.3))
+action, info = guard.act(ctx_video, ctx_state, goal_video, goal_state, prompt="reach green block avoid red obstacle")
+# info["status"] is "ok" or "fallback" (+ reason); `action` is always finite, clipped and rate-limited
+print(guard.stats())   # counters per reason, latency p50/p99, tripped flag -> export to your monitoring
+```
+
+It validates shapes, finiteness and value ranges before planning; enforces a hard planning deadline (a late plan
+is discarded and no new plan is started while it is still running); rejects NaN/Inf outputs; clips and
+slew-limits every action; falls back to a configurable policy (default: hold); and trips to
+fallback-only after `max_consecutive_fallbacks` failures in a row until an operator calls `reset()`.
+`python -m edge_vjepa.serve --safe ...` runs the closed-loop evaluation through it.
+
+This is a software guard, not a safety certification: a real robot still needs hardware limits and an
+independent e-stop. It also does not make the planner any better; see "Status and limitations" above.
 
 ## Property tests & SBOM
 
